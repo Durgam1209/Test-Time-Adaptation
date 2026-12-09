@@ -1,0 +1,335 @@
+\documentclass{article}
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\title{When Does Test-Time Adaptation Help or Harm? An Empirical Study of Accuracy, Calibration, Stability, and Overhead Under Distribution Shift}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Test-time adaptation (TTA) seeks to preserve image classifier reliability under distribution shifts using only unlabeled test batches at inference time. However, prior studies evaluate heterogeneous backbones and protocols, rarely report probability calibration alongside accuracy, and report conflicting stability under small batches, continual streams, and label imbalance \cite[p.~1]{wang2024_c7ba74}. In this study, we perform a strictly label-isolated empirical evaluation inside ResearchPilot comparing Source inference with BN-Adapt, Tent \cite[p.~1]{wang2021_0a7b23}, EATA \cite[p.~1]{niu2022_f9780f}, SAR \cite[p.~1]{niu2023_b941db}, and a simplified CoTTA variant \cite[p.~1]{wang2022_0f7b80} (evaluating 4–6 methods per suite according to experimental scope) on an externally pretrained CIFAR-10 ResNet-20 source checkpoint (92.60\% clean test accuracy, ECE = 0.0390 across all n = 10,000 test images) and CIFAR-10-C.
+
+Our recorded experiments establish five scoped empirical findings: (1) Under Severity 5 across the 15 core CIFAR-10-C test corruptions (single seed = 42, shared n = 1,000 base indices per corruption out of 19 archive corruptions), TTA raises mean accuracy from 49.97\% (Source) to 70.23\% (BN-Adapt)–70.89\% (EATA, +20.26 to +20.92 percentage points) while reducing 15-bin ECE by >50\% (0.3514 to 0.1651–0.1703), yet degrades accuracy by 1.45–4.50 percentage points on mild shifts (\texttt{brightness}, \texttt{jpeg\_compression}, and Severity 1). (2) Batch size strongly separates methods under fixed learning rate (\texttt{1e-3}) transient BatchNorm normalization (\texttt{EXP-2}, 3 seeds; persistent BN buffers remain unmodified throughout): at BS=1—where normalization falls back read-only to frozen source BN moments—Tent collapses to 10.25\% accuracy (99.50\% single-class predictions, ECE = 0.8957), whereas in small online batches (BS=4–16) SAR achieves higher accuracy (59.56–66.97\%) and lower ECE (0.1856–0.2047) than the other tested methods. (3) Unconstrained entropy minimization (Tent ECE = 0.1703) slightly worsens calibration relative to gradient-free BN-Adapt (ECE = 0.1683) on \texttt{EXP-1B}, whereas EATA and SAR achieve lower ECE (0.1651 and 0.1663) alongside small descriptive accuracy differences relative to Tent (70.89\% vs. 70.75\%). (4) All four adapters tested in \texttt{EXP-4} collapse below Source (14.83–23.12\% vs. 43.92\%) under online class-sorted label shift (\texttt{BN-Adapt} and \texttt{CoTTA} not tested); over 8 sequential domains in \texttt{EXP-3}, continual Tent loses 4.40 points of clean-ID accuracy versus 0.80 points for SAR, while a separate corrected evaluation of CoTTA's EMA prediction model (\texttt{model\_ema}) preserves 92.60\% from 92.70\% initial probe accuracy (-0.10 pts; historical student probe \texttt{91.40\%} is retained only as a diagnostic cross-check). (5) In a single unwarmed CPU timing run (\texttt{i5-7200U}, pre-loaded tensors, \texttt{EXP-5}), BN-Adapt matches Source latency (3.14 vs. 3.09 ms/img), EATA runs at 6.01 ms/img (700 sample-backwards vs. 1,000 for Tent at 7.30 ms/img), SAR runs at 11.43 ms/img (3.70x Source; 1,800 forwards, 1,600* historical pre-fix backwards), and unoptimized 4-view CoTTA runs at 27.37 ms/img (8.87x Source, reflecting 7,000 executed historical forwards despite 6,000 logged pre-fix).
+\end{abstract}
+
+\section{1. Introduction}
+Deep image classifiers trained via empirical risk minimization degrade sharply when test inputs encounter natural or synthetic distribution shifts such as sensor noise, optical blur, weather, or compression artifacts \cite[p.~1]{wang2021_0a7b23}. Test-time adaptation (TTA) offers an attractive remedy by adapting an already trained model to unlabeled target samples on the fly during inference without revisiting labeled source data \cite[p.~3]{wang2021_0a7b23}. Despite rapid algorithmic progress—spanning batch normalization recalibration, test-time entropy minimization \cite[p.~1]{wang2021_0a7b23}, active sample-filtered adaptation \cite[p.~1]{niu2022_f9780f}, sharpness-aware minimization \cite[p.~1]{niu2023_b941db}, and continual teacher-student consistency \cite[p.~1]{wang2022_0f7b80}—empirical conclusions across studies often conflict under realistic deployment constraints \cite[p.~1]{wang2024_c7ba74}.
+
+In practice, deployed models do not always receive large, shuffled, stationary, single-domain test batches. Target streams frequently arrive in small batches (down to single instances), traverse non-stationary domain sequences without reset boundaries, exhibit severe online class imbalance, or demand trustworthy probability estimates rather than merely high top-1 accuracy \cite[p.~2]{niu2023_b941db} \cite[p.~2]{lee2024_2f05c4}. Moreover, optimizing unsupervised confidence objectives such as Shannon entropy can reinforce misclassified predictions and induce severe over-confidence or trivial single-class collapse \cite[p.~4]{niu2023_b941db} \cite[p.~7]{lee2024_2f05c4}.
+
+In this study, we conduct a strictly label-isolated empirical investigation inside ResearchPilot evaluating baseline inference (Source) alongside BN-Adapt, Tent \cite[p.~1]{wang2021_0a7b23}, EATA \cite[p.~1]{niu2022_f9780f}, SAR \cite[p.~1]{niu2023_b941db}, and a simplified 4-view CoTTA implementation \cite[p.~1]{wang2022_0f7b80} across one clean baseline verification (\texttt{EXP-0}) and six corruption/stress experiments (\texttt{EXP-1A}, \texttt{EXP-1B}, \texttt{EXP-2}, \texttt{EXP-3}, \texttt{EXP-4}, \texttt{EXP-5}, evaluating 4–6 methods per suite under unified CIFAR-10 and CIFAR-10-C preprocessing). We jointly report classification accuracy, 15-bin Expected Calibration Error (ECE), Negative Log-Likelihood (NLL), Brier score, small-batch and continual-stream behavior, clean-domain catastrophic forgetting, class-imbalanced failure modes, and single-run CPU computational overhead, together with implementation-level audits distinguishing executed historical telemetry from post-audit code corrections.
+
+\section{2. Problem Statement \& Approved Research Questions}
+Let $f_{\theta_0}: \mathcal{X} \to \mathbb{R}^K$ denote a classifier pre-trained on labeled in-distribution (ID) source data $\mathcal{D}_S = \{(x_i, y_i)\}$ and deployed on unlabeled target test batches $x_t \sim \mathcal{D}_T$ where $P_T(x,y) \neq P_S(x,y)$. Under fully online test-time adaptation, the model generates prediction $\hat{y}_t = f_{\theta_t}(x_t)$ and may update parameters $\theta_t \to \theta_{t+1}$ using only unlabeled $x_t$ (and, where required by anti-forgetting regularizers, offline source-side summary statistics such as Fisher importance). Target ground-truth labels $y_t$ remain strictly unobserved by adaptation algorithms.
+
+Our research addresses five pre-registered research questions:
+\begin{enumerate}
+  \item \textbf{RQ1:} How much can test-time adaptation improve classification accuracy under common image distribution shifts?
+  \item \textbf{RQ2:} How stable are different adaptation methods when test batches are small or the test distribution changes over time?
+  \item \textbf{RQ3:} Does test-time adaptation improve or degrade prediction calibration under distribution shifts?
+  \item \textbf{RQ4:} Under what conditions does test-time adaptation fail or reduce performance compared with baseline inference?
+  \item \textbf{RQ5:} What is the computational overhead of different adaptation methods compared with standard inference?
+\end{enumerate}
+
+\section{3. Literature Review \& Research Gaps}
+\subsection*{3.1 Taxonomy of Test-Time Adaptation Approaches}
+Following Wang et al. \cite[p.~3]{wang2024_c7ba74}, test-time adaptation methods diverge along whether source training is altered and which parameters/objectives update during inference.
+
+\textbf{Training-Altered Test-Time Training (TTT Family).} Early TTT frameworks modify source training to co-optimize an auxiliary self-supervised task—such as rotation prediction \cite[p.~8]{chen2023_551210}—alongside supervised cross-entropy. However, Liu et al. show in \textbf{TTT++} \cite[p.~3]{liu2021_f66edb} \cite[p.~4]{liu2021_f66edb} that unconstrained auxiliary updates overfit self-supervision under severe distribution shifts and harm main-task accuracy, motivating contrastive SSL coupled with offline source feature moments ($\mu_z, \Sigma_z$) and dynamic queue moment matching. Similarly, Chen et al. (\textbf{ITTA}) \cite[p.~3]{chen2023_551210} \cite[p.~4]{chen2023_551210} replace fixed heuristic auxiliary tasks with a source-trained learnable consistency weight subnetwork $f_w(\cdot)$ aligned with main-task gradients and inject block-wise adaptive parameters $f_\Theta$ updated at test time. Notice that Table 4 of ITTA \cite[p.~8]{chen2023_551210} explicitly distinguishes original TTT's rotation estimation, Tent's entropy minimization, and ITTA's learnable consistency loss.
+
+\textbf{Fully Source-Free Post-Hoc Adaptation.} \textbf{Tent} \cite[p.~1]{wang2021_0a7b23} \cite[p.~3]{wang2021_0a7b23} avoids altering source training entirely by normalizing with target batch statistics during inference and optimizing channel-wise affine parameters $(\gamma, \beta)$ via batched Shannon entropy minimization. While Tent reports 14.3\% CIFAR-10-C severity-5 error with episodic domain resets at batch size 128 \cite[p.~5]{wang2021_0a7b23} (alongside 17.3\% error for gradient-free test-time BN normalization), subsequent studies uncover critical failure regimes:
+\begin{itemize}
+  \item \textbf{Continual Drift \& Forgetting:} \textbf{CoTTA} \cite[p.~7]{wang2022_0f7b80} \cite[p.~8]{wang2022_0f7b80} shows non-resetting \texttt{TENT-continual} degrades under sequential corruptions (60.9\% CIFAR-100-C error vs. 46.4\% Source) and gradual severity trajectories (30.7\% vs. 24.8\% Source), mitigating drift via an EMA mean teacher, confidence-gated augmentation averaging, and stochastic weight restoration \cite[p.~4]{wang2022_0f7b80} \cite[p.~6]{wang2022_0f7b80}. \textbf{EATA} \cite[p.~7]{niu2022_f9780f} \cite[p.~8]{niu2022_f9780f} confirms lifelong Tent collapses to 0\% clean and corrupted accuracy on ImageNet-C after three corruptions, countering this via active reliable ($S_{ent}$) and diverse ($S_{div}$) sample filtering plus diagonal Fisher anti-forgetting regularization \cite[p.~4]{niu2022_f9780f} \cite[p.~5]{niu2022_f9780f}.
+  \item \textbf{Wild Batch Size \& Class Imbalance:} \textbf{TIPI} \cite[p.~2]{nguyen2023_1f765f} \cite[p.~7]{nguyen2023_1f765f} shows Tent falls from 81.4\% (BS=200) to 17.4\% (BS=2) on CIFAR-10-C and introduces single-step FGSM $l_\infty$ reverse-KL transformation invariance. \textbf{SAR} \cite[p.~2]{niu2023_b941db} \cite[p.~8]{niu2023_b941db} diagnoses severe BN collapse under BS=1 (0.1\% on ImageNet-C), mixed domains (2.3\%), and online imbalanced label shifts (2.1\% Tent, 0.9\% EATA), proposing Group/LayerNorm backbones, deep-layer freezing, reliable entropy filtering, Sharpness-Aware Minimization (SAM), and moving-average entropy recovery \cite[p.~5]{niu2023_b941db} \cite[p.~18]{niu2023_b941db}.
+  \item \textbf{Backbone Sensitivity:} The \textbf{OTTA Survey} \cite[p.~18]{wang2024_c7ba74} \cite[p.~31]{wang2024_c7ba74} demonstrates that conclusions reverse on Vision Transformers (ViT-Base): LayerNorm Tent amplifies noise errors (84.93\% Gaussian noise vs. 60.12\% Source at BS=16), full-parameter CoTTA exhibits high error (52.47\% mean error across 15 CIFAR-10-C corruptions \cite[p.~31]{wang2024_c7ba74}), and optimizer choice flips ImageNet-C error by ~10\% \cite[p.~25]{wang2024_c7ba74}.
+\end{itemize}
+
+\subsection*{3.2 Synthesis of Research Gaps}
+Three empirical gaps directly motivate our experimental matrix:
+\begin{enumerate}
+  \item \textbf{Absence of Systematic Calibration Benchmarking (RQ3):} Tent explicitly leaves calibration interactions to future work \cite[p.~9]{wang2021_0a7b23}; CoTTA qualitatively cites miscalibrated pseudo-labels \cite[p.~2]{wang2022_0f7b80} \cite[p.~5]{wang2022_0f7b80}; EATA and SAR report no calibration metrics; and \textbf{AETTA} \cite[p.~2]{lee2024_2f05c4} \cite[p.~4]{lee2024_2f05c4} \cite[p.~7]{lee2024_2f05c4} documents that failing TTA models produce overconfident predictions while accuracy collapses, focusing on label-free accuracy estimation rather than comparative ECE/NLL/Brier tables across severities and batch sizes.
+  \item \textbf{Heterogeneous Evaluation Protocols Across Papers (RQ1, RQ2, RQ4):} Existing papers vary backbones (ResNet-26, WRN-28-10, ResNeXt-29, ResNet-50, ViT-Base), reset rules, and sample ordering, obscuring direct algorithmic trade-offs under one shared source checkpoint \cite[p.~1]{wang2024_c7ba74}.
+  \item \textbf{Joint Failure-Calibration-Overhead Trade-Offs (RQ4, RQ5):} Few studies jointly evaluate accuracy, ECE/NLL, class collapse ratio, clean-domain forgetting, and computational/backward work on a unified platform.
+\end{enumerate}
+
+\section{4. Experimental Protocol \& Methodology}
+\subsection*{4.1 Datasets, Preprocessing \& Experimental Design Scope}
+We evaluate on two external primary vision benchmarks (not stored inside the 9-unique-paper PDF literature library): \textbf{CIFAR-10} (Krizhevsky, 2009; \texttt{50,000} train / \texttt{10,000} test \texttt{32x32} RGB PNG images across 10 balanced classes, MIT license) and \textbf{CIFAR-10-C} (Hendrycks \& Dietterich, 2019; Zenodo record \texttt{2535967}, CC-BY-4.0). The local CIFAR-10-C distribution contains **19 corruption \texttt{.npy} files × 5 severities × 10,000 images (\texttt{950,000} total)** (\texttt{uint8} NHWC \texttt{[50000, 32, 32, 3]} plus \texttt{labels.npy}). Consistent with the standard 15-corruption CIFAR-10-C test protocol, \texttt{EXP-1B} evaluates all \textbf{15 core test corruptions} across Noise (\texttt{gaussian\_noise}, \texttt{shot\_noise}, \texttt{impulse\_noise}), Blur (\texttt{defocus\_blur}, \texttt{glass\_blur}, \texttt{motion\_blur}, \texttt{zoom\_blur}), Weather (\texttt{snow}, \texttt{frost}, \texttt{fog}, \texttt{brightness}), and Digital (\texttt{contrast}, \texttt{elastic\_transform}, \texttt{pixelate}, \texttt{jpeg\_compression}) families, while excluding the \textbf{4 extra validation corruptions} present in the archive (\texttt{gaussian\_blur}, \texttt{saturate}, \texttt{spatter}, \texttt{speckle\_noise}). Input channel normalization matches the upstream \texttt{chenyaofo/image-classification-codebase} CIFAR-10 configuration (\texttt{32x32} RGB, \texttt{[0,1]} scaling followed by \texttt{mean=(0.4914, 0.4822, 0.4465)}, \texttt{std=(0.2023, 0.1994, 0.2010)}) identically across all 6 evaluated methods.
+
+Because our local WSL2 CPU host (\texttt{Intel Core i5-7200U @ 2.50 GHz}, \texttt{3.8 GiB} RAM, no GPU) cannot train deep CIFAR backbones from scratch within interactive budgets, we use the externally pretrained \texttt{chenyaofo/pytorch-cifar-models} \texttt{cifar10\_resnet20} checkpoint (\texttt{272,474} parameters) and verify it locally across six scoped evaluation suites:
+\begin{itemize}
+  \item **\texttt{EXP-0} (Clean Baseline):** All \texttt{10,000} clean CIFAR-10 test images (\texttt{BS = 128}, \texttt{seed = 42}), \texttt{Source} only (\texttt{92.60\%} clean baseline).
+  \item **\texttt{EXP-1A} (Multi-Severity Matrix):** \texttt{n = 800} stratified images/stream across \texttt{4} corruptions (\texttt{gaussian\_noise}, \texttt{defocus\_blur}, \texttt{frost}, \texttt{contrast}) × \texttt{3} severities (\texttt{1, 3, 5}) × \texttt{3} seeds (\texttt{42, 123, 456}), \texttt{BS = 64}, methods \texttt{{Source, BN-Adapt, Tent, EATA, SAR}}. Because each seed subsamples \texttt{800 / 10,000} images via \texttt{stratified\_indices}, the 3 seeds share paired sample overlap: \texttt{56} images (\texttt{7.00\%}) between seeds \texttt{42} and \texttt{123}, \texttt{65} (\texttt{8.12\%}) between \texttt{42} and \texttt{456}, \texttt{72} (\texttt{9.00\%}) between \texttt{123} and \texttt{456}, and \texttt{6} (\texttt{0.75\%}) across all three seeds.
+  \item **\texttt{EXP-1B} (15-Corruption Benchmark):** Single seed (\texttt{seed = 42}), \texttt{n = 1,000}/corruption, \texttt{BS = 64}, Severity 5 across the 15 core corruptions, methods \texttt{{Source, BN-Adapt, Tent, EATA, SAR}}. Because \texttt{seed = 42} selects identical \texttt{stratified\_indices} on \texttt{labels.npy}, all 15 corruption evaluations apply different corruptions to the same \texttt{1,000} underlying test images.
+  \item **\texttt{EXP-2} (Small-Batch Sweep):** \texttt{n = 600}/stream across \texttt{gaussian\_noise} \& \texttt{contrast} (Severity 5) × \texttt{6} batch sizes (\texttt{1, 2, 4, 8, 16, 64}) × \texttt{3} seeds (\texttt{42, 123, 456}), methods \texttt{{Source, BN-Adapt, Tent, EATA, SAR}}.
+  \item **\texttt{EXP-3} (Continual Non-Resetting Stream \& Clean Forgetting):** Single seed (\texttt{seed = 42}), \texttt{BS = 64}, \texttt{n = 640}/domain across the exact 8-domain Severity-5 sequence \texttt{1. gaussian\_noise -> 2. impulse\_noise -> 3. defocus\_blur -> 4. glass\_blur -> 5. snow -> 6. fog -> 7. contrast -> 8. jpeg\_compression} without domain resets, interleaved with a clean-ID probe on a separate \texttt{n = 1,000} stratified clean CIFAR-10 test subset (\texttt{seed = 42}, yielding \texttt{92.70\%} step-0 Source accuracy, distinct from full \texttt{EXP-0} \texttt{92.60\%}). Methods: \texttt{{Source, Tent, EATA, SAR, CoTTA}} (\texttt{BN-Adapt} omitted because stateless per-batch normalization accumulates no persistent weight drift).
+  \item **\texttt{EXP-4} (Online Label Shift Stress Test):** \texttt{n = 800}/stream across \texttt{gaussian\_noise} \& \texttt{snow} (Severity 5) × \texttt{2} stream orders (\texttt{shuffled}, \texttt{class\_sorted}) × \texttt{2} batch sizes (\texttt{16, 64}) × \texttt{3} seeds (\texttt{42, 123, 456}). Tested only \texttt{{Source, Tent, EATA, SAR}}; \texttt{BN-Adapt} and \texttt{CoTTA} were not run in \texttt{EXP-4}.
+  \item **\texttt{EXP-5} (CPU Overhead Profile):** Single unwarmed CPU run (\texttt{seed = 42}) on pre-loaded, pre-normalized in-memory tensors (\texttt{n = 1,000}, \texttt{gaussian\_noise} Severity 5, \texttt{BS = 64}) across all \texttt{6} methods.
+\end{itemize}
+
+Across all suites, only aggregated stream-level CSV/JSON summary rows were saved; individual per-image logits and predictions were not retained on disk.
+
+\subsection*{4.2 BatchNorm Implementation Details, Adapter Deviations \& Telemetry Semantics}
+All methods initialize from \texttt{copy.deepcopy} of the identical pretrained \texttt{cifar10\_resnet20} checkpoint (\texttt{1,568} \texttt{BatchNorm2d} \texttt{(gamma, beta)} affine parameters out of \texttt{272,474} total). Under strict prequential target-label isolation (\texttt{tta\_benchmark.py:705}), every adapter receives only unlabeled input batches \texttt{x\_t} and emits pre-optimizer-update logits before external evaluation against \texttt{y\_t}.
+
+**Transient BatchNorm Normalization vs. Persistent Buffers (\texttt{\_set\_bn\_mode}, \texttt{tta\_benchmark.py:260-276}):**
+\begin{itemize}
+  \item **When \texttt{BS >= 2}:** \texttt{\_set\_bn\_mode(..., use\_batch\_stats=True)} sets every \texttt{nn.BatchNorm2d} module to \texttt{train()} mode with **\texttt{track\_running\_stats = False}**. Under PyTorch \texttt{\_BatchNorm.forward}, this passes \texttt{running\_mean=None} and \texttt{running\_var=None} to \texttt{F.batch\_norm(..., training=True)}, normalizing each mini-batch transiently with its current-batch $(\mu_B, \sigma_B^2)$ **without modifying persistent \texttt{running\_mean}, \texttt{running\_var}, or \texttt{num\_batches\_tracked} buffers**. Accordingly, none of the evaluated adapters perform persistent running-statistic adaptation.
+  \item **When \texttt{BS == 1}:** Because batch variance across a single sample is undefined in PyTorch \texttt{train()} mode, \texttt{\_set\_bn\_mode} switches \texttt{BatchNorm2d} modules to \texttt{eval()} with \texttt{track\_running\_stats = True}, normalizing read-only using the frozen stored source-domain \texttt{(running\_mean, running\_var)} buffers.
+\end{itemize}
+
+\textbf{Adapter Parameter Updates \& Documented Deviations:}
+\begin{itemize}
+  \item \textbf{Source:} Frozen weights (\texttt{0} trainable params, \texttt{requires\_grad=False}), \texttt{model.eval()}, stored source BN stats.
+  \item \textbf{BN-Adapt:} Frozen weights (\texttt{0} trainable params, \texttt{requires\_grad=False}) with transient batch BN normalization at \texttt{BS >= 2} (no source-prior interpolation). At \texttt{BS = 1}, falls back to frozen stored source BN stats (\texttt{BN-Adapt} equals \texttt{Source}).
+  \item **Tent \cite[p.~4]{wang2021_0a7b23}:** Updates all \texttt{1,568} BN \texttt{(gamma, beta)} affine parameters via Shannon entropy minimization (\texttt{Adam(lr=1e-3)}). \textbf{Deviations:} Uses fixed \texttt{lr = 1e-3} across all \texttt{BS = 1..64} rather than scaling LR linearly below \texttt{BS = 128} \cite[p.~5]{wang2021_0a7b23}; at \texttt{BS = 1}, uses stored source BN moments while still updating BN affine weights.
+  \item **EATA \cite[p.~4]{niu2022_f9780f}:** Updates all \texttt{1,568} BN \texttt{(gamma, beta)} affine parameters using entropy threshold \texttt{E\_0 = 0.4*ln(10)}, importance weighting \texttt{1/exp(H - E\_0)}, EMA cosine diversity filter \texttt{d\_margin = 0.4}, and diagonal Fisher penalty (\texttt{fisher\_alpha = 2000}, estimated once on \texttt{N = 1,000} clean CIFAR-10 training images using model pseudo-labels). \textbf{Deviations:} Uses \texttt{Adam(lr=1e-3)} instead of original CIFAR-10 \texttt{SGD(momentum=0.9, lr=0.005)} \cite[p.~6]{niu2022_f9780f} \cite[p.~12]{niu2022_f9780f}, applies \texttt{torch.abs(cos)} (equivalent for non-negative softmax probabilities), and falls back to stored source BN stats at \texttt{BS = 1}.
+  \item **SAR \cite[p.~18]{niu2023_b941db}:** Reliable entropy filtering (\texttt{E < 0.4*ln(10)}), SAM perturbation (\texttt{rho = 0.05}, \texttt{SGD(lr=1e-3, momentum=0.9)}), and moving-average collapse recovery. \textbf{Deviations \& Step-2 Guard:} (1) Evaluated on **BatchNorm \texttt{ResNet-20}** rather than the paper's GroupNorm/LayerNorm backbones (\texttt{ResNet-50-GN}/\texttt{ViT-LN}); (2) freezes \texttt{layer3} BN \textbf{affine gradients} (\texttt{672} trainable params out of \texttt{1,568}) while \texttt{layer3} still uses transient batch BN normalization at \texttt{BS >= 2}; (3) SAM Step 2 runs \texttt{model(x[active])} with transient batch BN stats over the filtered subset \texttt{x[active]} when \texttt{n\_act >= 2}; (4) uses CIFAR-calibrated \texttt{reset\_constant\_em = 0.03} (vs. ImageNet \texttt{0.2}, \texttt{0} resets triggered); (5) in Phase 1 post-audit hardening (\texttt{tta\_benchmark.py:570}), a single-survivor guard (\texttt{\_set\_bn\_mode(self.model, batch\_size=n\_act)}) was added before Step 2 so that if filtering leaves \texttt{n\_act == 1} sample from a batch with \texttt{BS >= 2}, Step 2 switches to read-only stored source BN moments (\texttt{eval(); track\_running\_stats=True}), performing the filtered sample's SAM gradient update without altering the SAR optimization objective or \texttt{n\_act >= 2} behavior.
+  \item **CoTTA (Simplified Variant) \cite[p.~5]{wang2022_0f7b80}:** Updates all \texttt{272,474} student (\texttt{model}) parameters via \texttt{Adam(lr=1e-4)} toward an EMA teacher (\texttt{model\_ema}, \texttt{alpha = 0.999}, EMA over \texttt{.parameters()} only with persistent BN buffers untouched) and stochastic restoration (\texttt{rst\_prob = 0.01}) toward frozen \texttt{model\_anchor}. At \texttt{BS >= 2}, both \texttt{model} and \texttt{model\_ema} normalize with transient batch stats (\texttt{BS = 1} falls back to stored source stats), while \texttt{model\_anchor} always runs in \texttt{eval()} with stored source stats. \textbf{Major Deviations:} (1) Uses **\texttt{4} deterministic flip/roll views** (\texttt{x}, horizontal flip, vertical roll \texttt{+2}, flipped horizontal roll \texttt{-2}) instead of the paper's **\texttt{32} random augmentations** \cite[p.~6]{wang2022_0f7b80}; (2) uses **\texttt{Adam(lr=1e-4)}** (\texttt{10x} smaller than CIFAR-10 \texttt{lr=1e-3}); (3) uses \textbf{batch-mean} anchor confidence gating (\texttt{mean(max\_prob) < 0.92}) instead of per-sample gating; (4) returns \textbf{unaugmented EMA teacher logits} \texttt{model\_ema(x)} as evaluation predictions while augmented views supervise only the student update. Accordingly, CoTTA results here reflect a simplified prototype, not a full-scale reproduction.
+\end{itemize}
+
+**Backward \& Forward Telemetry Semantics (\texttt{StepStats}):** Across the benchmark (\texttt{tta\_benchmark.py:280-292}), \texttt{StepStats.forwards} counts image-level forward passes, and **\texttt{StepStats.backwards} counts total active loss-contributing samples participating in executed \texttt{.backward()} calls** (not the count of \texttt{.backward()} Python invocations): \texttt{0} for \texttt{Source}/\texttt{BN-Adapt}, \texttt{B} per step for \texttt{Tent}/\texttt{CoTTA}, \texttt{int(idx\_active.numel())} for \texttt{EATA} when active, and \texttt{n\_act + n\_act2} for \texttt{SAR} (where \texttt{n\_act} participates in SAM Step 1 \texttt{loss1.backward()} and \texttt{n\_act2 = int(mask2.sum().item())} participates in Step 2 \texttt{loss2.backward()}). Note that historical \texttt{EXP-5} artifacts logged two pre-fix telemetry bugs—\texttt{SAR backwards = 1,600} (\texttt{n\_act * 2}, overcounting rejected Step-2 samples) and \texttt{CoTTA forwards = 6,000} (undercounting \texttt{7,000} executed forwards)—which are preserved untouched in the stored archives and detailed in Section 10 and Appendix A.
+
+\section{5. Dataset Validation \& Clean Source Baseline}
+\textbf{Dataset Integrity.} Official CIFAR-10 (\texttt{50,000} train / \texttt{10,000} test PNGs, \texttt{1,000}/class) and CIFAR-10-C (Zenodo record \texttt{2535967}, tarball MD5 \texttt{56bf5dcef84df0e2308c6dcbcbbd8499}) were verified inside ResearchPilot. All \texttt{19} extracted \texttt{.npy} files (\texttt{153,600,128} bytes each, \texttt{(50000, 32, 32, 3)} \texttt{uint8}, \texttt{labels.npy} \texttt{(50000,)} \texttt{uint8}) match their manifest checksums (\texttt{0} mismatches). As noted in Section 4.1, \texttt{EXP-1B} evaluates the \texttt{15} core test corruptions and excludes the \texttt{4} extra validation files.
+
+**Clean Baseline Verification (\texttt{EXP-0} vs. \texttt{EXP-3} Probe).** Evaluating the cached external checkpoint \texttt{chenyaofo/pytorch-cifar-models:cifar10\_resnet20} on all \texttt{10,000} clean CIFAR-10 test images (\texttt{EXP-0}, \texttt{BS = 128}) establishes clean baseline performance: \textbf{Top-1 Accuracy = 92.60\%} (Error = \texttt{7.40\%}, Macro-F1 = \texttt{0.9261}), \textbf{15-bin ECE = 0.0390}, \textbf{NLL = 0.2815}, \textbf{Brier = 0.1187}, mean confidence = \texttt{0.9642} (overconfidence gap = \texttt{+0.0382}), mean entropy = \texttt{0.0994} nats, and end-to-end \texttt{ImageFolder} disk I/O + normalization + forward latency = \textbf{11.41 ms/image}. On the distinct \texttt{1,000}-image stratified clean test subset (\texttt{seed = 42}) used as the forgetting probe in \texttt{EXP-3}, \texttt{Source} measures \textbf{92.70\%} (\texttt{ECE = 0.0460}). Because clean CIFAR-10 mean entropy (\texttt{0.0994}) falls below SAR's ImageNet collapse-reset threshold (\texttt{0.2} \cite[p.~20]{niu2023_b941db}), \texttt{SARAdapter} executed with \texttt{reset\_constant\_em = 0.03} across all suites (\texttt{0} resets triggered).
+
+\section{6. Accuracy \& Severity Analysis Across Distribution Shifts (RQ1)}
+**Multi-Severity Progression (\texttt{EXP-1A}, Figure 1).** Across four family-representative corruptions (\texttt{gaussian\_noise}, \texttt{defocus\_blur}, \texttt{frost}, \texttt{contrast}) evaluated at severities 1, 3, and 5 over 3 paired subsample seeds (\texttt{42, 123, 456}, \texttt{7.00\%–9.00\%} pairwise overlap, \texttt{n = 800/stream}, \texttt{BS = 64}; \texttt{CoTTA} not included):
+\begin{itemize}
+  \item \textbf{Severity 1 (Mild Shift):} Source attains \textbf{85.28\%} (\texttt{8.53\%} condition-row SD across 12 cells; \texttt{0.83\%} across-seed SD), outperforming all adapted models (\texttt{Tent 83.83\%}, \texttt{EATA 83.78\%}, \texttt{SAR 83.44\%}, \texttt{BN-Adapt 83.30\%}) by \texttt{1.45–1.98} percentage points. When baseline accuracy is already high, finite-batch normalization variance (\texttt{BS = 64}) perturbs well-calibrated source statistics.
+  \item \textbf{Severity 3 (Moderate Shift):} Source drops to \textbf{65.47\%} (\texttt{22.13\%} row SD; \texttt{0.60\%} seed SD), while TTA raises mean accuracy by \textbf{+11.35 to +11.65 points} (\texttt{EATA 77.11\%}, \texttt{Tent 77.04\%}, \texttt{SAR 76.93\%}, \texttt{BN-Adapt 76.82\%}).
+  \item \textbf{Severity 5 (Severe Shift):} Source falls to \textbf{37.43\%} (\texttt{15.54\%} row SD; \texttt{0.45\%} seed SD), whereas adaptation yields \textbf{+34.12 to +34.55 point} improvements (\texttt{EATA 71.98\%} [\texttt{0.96\%} seed SD], \texttt{Tent 71.98\%} [\texttt{1.08\%} seed SD], \texttt{SAR 71.69\%} [\texttt{1.19\%} seed SD], \texttt{BN-Adapt 71.55\%} [\texttt{1.19\%} seed SD]). Because seeds subsample a shared \texttt{10,000}-image pool with overlap and Severity-1 deltas are negative, pooled parametric *p*-values are omitted.
+\end{itemize}
+
+**All 15 Standard CIFAR-10-C Corruptions (\texttt{EXP-1B}, Figure 2, Table 1).** At Severity 5 (\texttt{n = 1,000}/corruption, single \texttt{seed = 42} over shared base image indices, \texttt{BS = 64}; \texttt{CoTTA} not included):
+\begin{itemize}
+  \item Grand mean accuracy across the 15 standard test corruptions rises from \textbf{49.97\% (Source)} (\texttt{20.29\%} cross-corruption SD) to \textbf{70.23\% (BN-Adapt)}, \textbf{70.45\% (SAR)}, \textbf{70.75\% (Tent)}, and \textbf{70.89\% (EATA)} (\texttt{9.64\%} SD). Note that the \texttt{+0.14}-point difference between \texttt{EATA} (\texttt{70.89\%}) and \texttt{Tent} (\texttt{70.75\%}) is a small single-seed descriptive difference rather than evidence of statistical superiority.
+  \item Family breakdown (\texttt{4} families) shows close descriptive grouping across adapted methods: Noise (\texttt{23.00\% Source -> 55.83\% BN-Adapt -> 56.63\% Tent / 56.57\% EATA}), Blur (\texttt{50.70\% -> 74.10\% EATA}), Digital (\texttt{50.50\% -> 72.78\% EATA}), and Weather (\texttt{68.95\% -> 76.65\% Tent / 76.55\% EATA}).
+  \item Descriptively, \textbf{contrast} sees the largest single-domain gain (\texttt{24.3\% Source -> 80.7\% EATA}, \texttt{+56.4} pts), whereas \textbf{brightness} (\texttt{87.3\% Source -> 83.3–84.2\%}) and \textbf{jpeg\_compression} (\texttt{69.4\% Source -> 64.9–67.6\%}) consistently degrade across all tested adapters.
+\end{itemize}
+
+\section{7. Small-Batch Stability \& Continual Non-Stationary Streams (RQ2)}
+**Small-Batch Regime (\texttt{EXP-2}, Figure 3, Table 2).** Evaluating \texttt{BS in (1, 2, 4, 8, 16, 64)} across \texttt{gaussian\_noise} and \texttt{contrast} (Severity 5, \texttt{3} seeds, \texttt{n = 600/stream}; \texttt{CoTTA} not included):
+\begin{itemize}
+  \item **Single-Sample Regime (\texttt{BS = 1}):** Under \texttt{\_set\_bn\_mode}, BatchNorm falls back read-only to frozen source running statistics at \texttt{BS = 1} (\texttt{BN-Adapt} equals \texttt{Source} at \textbf{24.44\%} [\texttt{1.11\%} seed SD]). Stepping BN affine parameters per sample at unscaled fixed \texttt{lr = 1e-3} drives \textbf{Tent} to \textbf{10.25\%} (\texttt{0.14\%} seed SD) with \textbf{99.50\%} single-class predictions (\texttt{dominant\_pred\_ratio = 0.9950}) \cite[p.~2]{niu2023_b941db} \cite[p.~2]{nguyen2023_1f765f}. \textbf{EATA} (\texttt{23.08\%}, \texttt{dominant\_pred\_ratio = 0.3603}) and \textbf{SAR} (\texttt{13.06\%}) also remain below \texttt{Source}.
+  \item **Tiny Batches (\texttt{BS = 2}):** Transient batch-stat \texttt{BN-Adapt} (\texttt{47.53\%}), \texttt{SAR} (\texttt{47.50\%}), and \texttt{EATA} (\texttt{47.06\%}) nearly double \texttt{Source}, whereas unscaled-LR \texttt{Tent} (\texttt{38.06\%}, \texttt{dominant\_pred\_ratio = 0.2589}) remains visibly unstable.
+  \item **Small Online Batches (\texttt{BS = 4, 8, 16}):\textbf{ }SAR\textbf{ records higher mean accuracy and lower ECE than the other tested methods: }59.56\%** at \texttt{BS=4} (vs. \texttt{Tent 55.64\%}, \texttt{BN-Adapt 56.06\%}, \texttt{EATA 56.94\%}), \textbf{64.08\%} at \texttt{BS=8} (vs. \texttt{Tent 61.97\%}), and \textbf{66.97\%} at \texttt{BS=16} (vs. \texttt{Tent 65.81\%}) \cite[p.~5]{niu2023_b941db}.
+  \item **Large Batches (\texttt{BS = 64}):** All four adapters fall within \texttt{69.33–69.75\%} (\texttt{EATA 69.75\%}, \texttt{SAR 69.61\%}, \texttt{BN-Adapt 69.39\%}, \texttt{Tent 69.33\%}).
+\end{itemize}
+
+**Continual Non-Resetting Stream (\texttt{EXP-3}, Figure 4).** Streaming the 8 consecutive Severity-5 corruptions (\texttt{gaussian\_noise -> impulse\_noise -> defocus\_blur -> glass\_blur -> snow -> fog -> contrast -> jpeg\_compression}; \texttt{n = 640}/domain, \texttt{BS = 64}, \texttt{seed = 42}, \texttt{BN-Adapt} omitted) without domain-boundary resets:
+\begin{itemize}
+  \item \textbf{OOD Accuracy:} Across this single-seed continual sequence, 8-domain mean OOD accuracy spans \textbf{69.57\% (EATA)}, \textbf{68.89\% (Tent)}, \textbf{68.75\% (SAR)}, and \textbf{67.85\% (simplified CoTTA)} vs. \textbf{45.80\% (Source)}. The \texttt{+0.68}-point edge of \texttt{EATA} over \texttt{Tent} reflects a single-seed descriptive difference, and on final domain step 8 (\texttt{jpeg\_compression}), simplified CoTTA falls to \texttt{63.44\%} below \texttt{Source} (\texttt{67.19\%}).
+  \item **Clean-ID Retention Probe (\texttt{n = 1,000} Clean CIFAR-10 Probe, \texttt{seed = 42}):** Starting from \texttt{92.70\%} (\texttt{ECE = 0.0460}), \textbf{Tent} declines monotonically across all 8 domains (\texttt{92.7 -> 91.5 -> 91.1 -> 90.8 -> 90.4 -> 90.2 -> 90.0 -> 89.5 -> 88.30\%}, \textbf{-4.40 pts}) and \texttt{EATA} finishes at \texttt{89.10\%} (\texttt{-3.60} pts), whereas \textbf{SAR} retains \texttt{91.90\%} (\texttt{-0.80} pts) \cite[p.~7]{niu2022_f9780f} \cite[p.~2]{wang2022_0f7b80}.
+  \item **Corrected CoTTA EMA-Teacher Retention (\texttt{exp3\_cotta\_ema\_clean\_retention\_corrected.json}):** Because historical \texttt{EXP-3} mistakenly probed CoTTA's student (\texttt{adapter.model}, recording \texttt{91.40\%} / \texttt{-1.30} pts, retained as the dotted diagnostic-only series in corrected Figure 4), we executed an isolated clean-retention verification using the Phase 1 corrected \texttt{\_eval\_clean\_retention} probing CoTTA's actual prediction module (\texttt{adapter.model\_ema}) under identical \texttt{EXP-3} settings (\texttt{n=640}/domain, \texttt{n\_clean\_probe=1000}, \texttt{seed=42}). Across all 8 sequential domains, OOD accuracy and the student cross-check (\texttt{92.1 -> 91.9 -> 91.9 -> 91.8 -> 92.1 -> 91.5 -> 91.1 -> 91.40\%}) reproduced historical \texttt{EXP-3} exactly, while the **EMA teacher (\texttt{model\_ema}) retained 92.60\%\textbf{ from its }92.70\%** initial accuracy (\texttt{92.70 -> 92.70 -> 92.70 -> 92.70 -> 92.70 -> 92.70 -> 92.70 -> 92.60 -> 92.60\%}; \textbf{-0.10 percentage points}, \texttt{ECE: 0.0460 -> 0.0414}). This low drift aligns with CoTTA's slow EMA decay (\texttt{ema\_alpha = 0.999} over 80 gradient steps); the historical \texttt{91.40\%} score is preserved only as a diagnostic student cross-check.
+\end{itemize}
+
+\section{8. Prediction Calibration Under Distribution Shift \& Adaptation (RQ3)}
+To address the scarcity of quantitative calibration evaluation in prior TTA studies \cite[p.~9]{wang2021_0a7b23} \cite[p.~2]{lee2024_2f05c4}, we report 15-bin ECE, NLL, Brier score, and overconfidence gap across our recorded runs:
+\begin{enumerate}
+  \item \textbf{Severe Shift Calibration Gains:} Under Severity 5 (\texttt{EXP-1B}, \texttt{15} core corruptions, single \texttt{seed = 42}), unadapted \texttt{Source} is severely overconfident (\texttt{mean\_conf = 0.8498} vs. \texttt{acc = 49.97\%}, \texttt{overconf\_gap = +0.3501}, **\texttt{ECE = 0.3514}\textbf{, }\texttt{NLL = 2.7198}**). Adaptation reduces grand-mean ECE by more than half across all four tested adapters (\texttt{0.3514 -> 0.1651–0.1703}; \texttt{EXP-1A} Severity-5 ECE drops from \texttt{0.4552} to \texttt{0.1606–0.1654}). Descriptively across the 15 shared-index corruption domains within each method (\texttt{n = 15}), higher error tracks higher ECE (\texttt{Pearson r = 0.9931–0.9957}, \texttt{Spearman rho = 0.9679–0.9866}; treated purely as descriptive association without *p*-values because all 15 domains corrupt a shared single-seed sample pool).
+  \item \textbf{Entropy Minimization Over-Sharpening Penalty:} Descriptively across \texttt{EXP-1B}, unconstrained \textbf{Tent} shows higher ECE (\texttt{0.1703}, \texttt{overconf\_gap = +0.1692}) than gradient-free \textbf{BN-Adapt} (\texttt{ECE = 0.1683}), as well as across severities 3 and 5 in \texttt{EXP-1A} (\texttt{Tent ECE = 0.1320 / 0.1654} vs. \texttt{BN-Adapt 0.1265 / 0.1614}). On \texttt{contrast} (\texttt{EXP-1B}), Tent's ECE is \texttt{0.1309} vs. \texttt{BN-Adapt 0.1025} and \texttt{EATA 0.0940}. Across small batches (\texttt{EXP-2}, \texttt{BS = 2–16}), Tent's calibration gap widens (\texttt{ECE = 0.2926} at \texttt{BS=2} and \texttt{0.2152} at \texttt{BS=16} vs. \texttt{SAR 0.1061 / 0.1856}).
+  \item **Descriptive Calibration Ordering (\texttt{EATA} \& \texttt{SAR}):** In \texttt{EXP-1B}, \texttt{EATA} exhibits the lowest mean \textbf{ECE (0.1651)}, \textbf{NLL (1.1988)}, and \textbf{Brier (0.4472)}, closely followed by \texttt{SAR} (\texttt{ECE = 0.1663}). In \texttt{EXP-3}, \texttt{SAR} records the lowest continual OOD mean \textbf{ECE (0.1845 vs. EATA 0.1850, CoTTA 0.1889, Tent 0.1962)}, and leads across \texttt{BS = 4–16} in \texttt{EXP-2}.
+\end{enumerate}
+
+\section{9. Failure \& Degradation Analysis (RQ4)}
+Our experiments document four concrete conditions under our tested \texttt{ResNet-20-BN} configuration where TTA degrades accuracy or calibration below baseline \texttt{Source} inference:
+\begin{enumerate}
+  \item **Wild Online Class-Sorted Label Shift (\texttt{EXP-4}, Figure 5):** On \texttt{ResNet-20-BN} under Severity-5 \texttt{gaussian\_noise} and \texttt{snow} (\texttt{3} seeds, \texttt{n = 800}, evaluating \texttt{Source, Tent, EATA, SAR}; \texttt{BN-Adapt} and \texttt{CoTTA} were not tested): when batches arrive IID-shuffled (\texttt{BS=64}), adaptation improves accuracy by \texttt{+19.5–19.8} pts (\texttt{Source 43.92\% -> Tent 63.75\%, SAR 63.60\%, EATA 63.44\%}). When the exact same samples arrive sorted sequentially by class (\texttt{class\_sorted}), \textbf{every tested BN-based adapter collapses below Source}: at \texttt{BS=64}, \texttt{Tent = 23.12\%}, \texttt{SAR = 22.90\%}, \texttt{EATA = 22.88\%} (\texttt{-20.8 to -21.0} pts vs. Source; \texttt{ECE} rises from \texttt{0.4222} to \texttt{0.5406–0.5423}); at \texttt{BS=16}, accuracy drops to \texttt{Tent 14.83\%}, \texttt{SAR 15.17\%}, \texttt{EATA 15.31\%} (\texttt{ECE = 0.5951–0.6061}, \texttt{NLL = 5.73–5.89}). Replacing source moments with class-biased batch moments strips inter-class centering cues regardless of SAM or sample filtering—aligning with SAR's recommendation to use batch-agnostic GroupNorm/LayerNorm under online label imbalance \cite[p.~8]{niu2023_b941db}.
+  \item **Mild Distribution Shifts (\texttt{EXP-1A}, \texttt{EXP-1B}):** Whenever unadapted \texttt{Source} accuracy is already high (\texttt{brightness} \texttt{87.3\%}, \texttt{jpeg\_compression} \texttt{69.4\%}, or Severity-1 mean \texttt{85.28\%}), all tested TTA adapters underperform \texttt{Source} (\texttt{-1.45 to -4.50} pts).
+  \item **Single-Sample Gradient Collapse (\texttt{EXP-2}):** Under frozen source BN moments and fixed \texttt{lr = 1e-3} at \texttt{BS = 1}, \texttt{Tent} collapses \texttt{99.50\%} of outputs onto one class (\texttt{10.25\%} acc, \texttt{ECE = 0.8957}).
+  \item **Long-Horizon Clean-ID Forgetting (\texttt{EXP-3}):** Continual \texttt{Tent} declines \texttt{-4.40} pts (\texttt{92.70\% -> 88.30\%}) on clean CIFAR-10 without resets, and \texttt{EATA} declines \texttt{-3.60} pts (\texttt{92.70\% -> 89.10\%}).
+\end{enumerate}
+
+\section{10. Computational Overhead \& Efficiency Trade-Offs (RQ5)}
+**Measured Resource Profile (\texttt{EXP-5}, Figure 6, Table 3).\textbf{ All six methods were timed in a }single, unwarmed CPU execution** (\texttt{seed = 42}, \texttt{i5-7200U}) on pre-decoded, pre-normalized in-memory tensors (\texttt{n = 1,000} CIFAR-10-C \texttt{gaussian\_noise} Severity 5, \texttt{BS = 64}) using \texttt{time.perf\_counter()} inside \texttt{evaluate\_stream\_online}.
+\begin{itemize}
+  \item \textbf{Scope of Timing Measurement:} Reported \texttt{ms/image} includes forward passes, backward passes, optimizer steps, SAM perturbations/unperturbations (\texttt{SAR}), \texttt{4}-view \texttt{\_augment\_views} + anchor/EMA teacher forwards + EMA updates + stochastic weight restoration (\texttt{CoTTA}), collapse-reset checks (\texttt{SAR}, 0 triggered), and \texttt{logits.cpu()} conversion. It excludes PNG disk I/O and normalization (performed before timing, unlike \texttt{EXP-0}'s \texttt{11.41 ms/img} end-to-end measurement), checkpoint loading, offline EATA Fisher computation (\texttt{1,000} training images cached once), and post-loop metric scoring.
+  \item \textbf{Measured CPU Frontier:} \textbf{BN-Adapt} adds \texttt{+35.0} pts accuracy over Source (\texttt{21.6\% -> 56.6\%}) at \textbf{3.14 ms/img} (\texttt{0} backwards, \texttt{1.02x} Source \textbf{3.09 ms/img}). \textbf{EATA} reaches \textbf{58.1\% accuracy} at \textbf{6.01 ms/img} (\texttt{1.95x} Source), executing \textbf{700 sample-backwards} (\texttt{-30\%} vs. Tent's \texttt{1,000} at \textbf{7.30 ms/img}, \texttt{2.36x}, \texttt{57.6\%}).
+  \item **SAR Telemetry Accounting Note (\texttt{n\_act + n\_act2}):\textbf{ }SAR\textbf{ runs at }11.43 ms/img** (\texttt{3.70x} Source, \texttt{57.0\%}, \texttt{621.6 MB} RSS, \texttt{1,800} forwards across \texttt{672} trainable params). The preserved \texttt{EXP-5} JSON records **\texttt{1,600*} sample-backwards** (\texttt{800 active\_samples * 2}), which reflects the pre-Phase-1.1 formula \texttt{n\_act * 2} and overcounts samples whenever Step 2 filtering rejects part or all of a batch (\texttt{mask2.sum() < n\_act}). Phase 1.1 corrected SAR telemetry to \texttt{n\_act + n\_act2} without altering SAR optimization.
+  \item **CoTTA Historical Execution vs. Post-Fix Accounting (\texttt{27.371 ms/img}):** Historical \texttt{EXP-5} simplified \textbf{CoTTA} (\texttt{n\_aug = 4}, \texttt{lr = 1e-4}, \texttt{272,474} params) ran at \textbf{27.37 ms/img} (\textbf{8.87x} Source latency, \texttt{623.5 MB} RSS, \texttt{1,000} backwards, \texttt{56.6\%} acc), consistent with literature warnings on augmentation and full-model TTA overhead \cite[p.~23]{wang2024_c7ba74}. Although pre-Phase-1 telemetry logged **\texttt{6,000}\textbf{ forwards, code inspection established that the historical run actually executed }\texttt{7,000} image-level forwards** (\texttt{1,000} anchor + \texttt{1,000} standard EMA + \texttt{4,000} augmented EMA views including \texttt{1,000} redundant identity \texttt{x} passes + \texttt{1,000} student); thus \texttt{27.371 ms/image} measures that unoptimized \texttt{7,000}-forward execution. Phase 1 subsequently removed the redundant identity-view EMA call (reusing \texttt{teacher\_logits\_std}), yielding exact **\texttt{6B} (low-confidence)\textbf{ and }\texttt{3B} (high-confidence)** forward counts for future runs; post-optimization \texttt{EXP-5} latency has not been re-profiled.
+\end{itemize}
+
+\section{11. Direct Synthesis Answering Approved Research Questions}
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Approved Research Question & Scoped Empirical Answer Established by Recorded Evidence & Supporting Evidence \\
+\midrule
+\textbf{RQ1:} How much can test-time adaptation improve classification accuracy under common image distribution shifts? & Across the 15 core Sev-5 corruptions (\texttt{EXP-1B}, \texttt{seed=42}, \texttt{CoTTA} omitted), mean accuracy rises by \textbf{+20.26 to +20.92 pts} (\texttt{49.97\% Source -> 70.23\% BN-Adapt .. 70.89\% EATA}; \texttt{EATA} vs. \texttt{Tent} \texttt{70.75\%} is a small descriptive gap), and \texttt{EXP-1A} Sev-5 (\texttt{n=800}, 3 paired seeds) gains \texttt{+34.12 to +34.55} pts, whereas all tested adapters degrade \texttt{-1.45 to -4.50} pts on mild shifts (\texttt{brightness}, \texttt{jpeg\_compression}, Sev-1). & EXP-1A, EXP-1B, Fig. 1–2, Table 1 \\
+\textbf{RQ2:} How stable are different adaptation methods when test batches are small or the test distribution changes over time? & In \texttt{EXP-2} (\texttt{CoTTA} omitted), \textbf{SAR} achieves higher accuracy across \texttt{BS=4–16} (\texttt{59.56–66.97\%} vs. Tent \texttt{55.64–65.81\%}); at \texttt{BS=1} (read-only stored source BN fallback + unscaled \texttt{lr=1e-3}), Tent collapses (\texttt{10.25\%}). In \texttt{EXP-3} (\texttt{BN-Adapt} omitted), continual OOD accuracy spans \texttt{67.85–69.57\%}; \textbf{SAR} retains \texttt{91.90\%} clean ID (\texttt{-0.80} pts vs. Tent \texttt{-4.40} pts), and the corrected EMA-teacher (\texttt{model\_ema}) probe for simplified \textbf{CoTTA} retains **\texttt{92.60\%} (\texttt{-0.10} pts from \texttt{92.70\%})**, whereas the historical \texttt{91.40\%} student probe reflects \texttt{adapter.model}. & EXP-2, EXP-3, Corrected EMA Artifact, Fig. 3–4, Table 2 \\
+\textbf{RQ3:} Does test-time adaptation improve or degrade prediction calibration under distribution shifts? & \textbf{Improves under severe shifts} (\texttt{EXP-1B} ECE falls from \texttt{0.3514} to \texttt{0.1651–0.1703}; descriptive error–ECE correlation across 15 shared-index domains per method \texttt{Pearson r = 0.993–0.996}), **but unconstrained Tent slightly worsens ECE (\texttt{0.1703}) relative to gradient-free \texttt{BN-Adapt} (\texttt{0.1683})**; \texttt{EATA} (\texttt{0.1651}) and \texttt{SAR} (\texttt{0.1663}, continual \texttt{0.1845}) show lower ECE. & EXP-1A, EXP-1B, EXP-2, EXP-3, Fig. 1–2, Table 1 \\
+\textbf{RQ4:} Under what conditions does test-time adaptation fail or reduce performance compared with baseline inference? & (1) \textbf{Class-sorted label shift} on BN models (\texttt{EXP-4}, \texttt{{Source, Tent, EATA, SAR}} only: \texttt{14.83–23.12\%} vs. \texttt{43.92\%} Source); (2) \textbf{Mild shifts} (\texttt{brightness}, \texttt{jpeg\_compression}, Sev-1); (3) **\texttt{BS=1} unscaled-LR Tent** (\texttt{10.25\%}, \texttt{99.50\%} 1-class collapse); (4) \textbf{Continual clean-ID forgetting} (\texttt{Tent -4.40} pts, \texttt{EATA -3.60} pts). & EXP-1B, EXP-2, EXP-3, EXP-4, Fig. 5 \\
+\textbf{RQ5:} What is the computational overhead of different adaptation methods compared with standard inference? & In a single unwarmed CPU profile (\texttt{EXP-5}, pre-loaded tensors, excludes Fisher setup), \texttt{BN-Adapt} (\texttt{1.02x}, \texttt{0} bwd) matches \texttt{Source} (\texttt{3.09 ms/img}); \texttt{EATA} (\texttt{1.95x}, \texttt{700} sample-bwd) is faster than \texttt{Tent} (\texttt{2.36x}, \texttt{1,000} bwd); \texttt{SAR} costs \texttt{3.70x} (\texttt{1,800} fwd / \texttt{1,600*} historical pre-fix bwd); unoptimized 4-view \texttt{CoTTA} costs \texttt{8.87x} (\texttt{27.371 ms/img}, **\texttt{7,000} executed historical fwd** / \texttt{6,000} logged; post-fix \texttt{6B/3B} timing unmeasured). & EXP-5, Fig. 6, Table 3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{12. Limitations \& Threats to Validity}
+\begin{itemize}
+  \item \textbf{Backbone \& BatchNorm Architecture Scope:} All experiments share one externally pretrained \texttt{ResNet-20} BatchNorm backbone (\texttt{272,474} params) for CPU feasibility. As shown by SAR \cite[p.~8]{niu2023_b941db} and the OTTA Survey \cite[p.~18]{wang2024_c7ba74} \cite[p.~31]{wang2024_c7ba74}, GroupNorm/LayerNorm architectures behave very differently under class-sorted label shift and noise corruptions.
+  \item \textbf{Implementation Deviations \& Telemetry History:} Several adapters diverge from their reference codebases (Section 4.2): fixed \texttt{lr = 1e-3} across small \texttt{BS} in \texttt{Tent}; \texttt{Adam(lr=1e-3)} instead of \texttt{SGD(lr=0.005)} in \texttt{EATA}; BN \texttt{ResNet-20} with \texttt{layer3} BN affine freeze (while \texttt{layer3} batch normalization remains active at \texttt{BS >= 2}), filtered-subset batch BN in Step 2, \texttt{reset\_constant\_em = 0.03}, and post-audit \texttt{n\_act == 1} Step-2 fallback in \texttt{SAR}; and \texttt{4}-view / \texttt{lr = 1e-4} / batch-mean-gate / unaugmented EMA evaluation in \texttt{CoTTA}. The preserved historical \texttt{EXP-3} PNG (\texttt{fig\_exp3\_continual\_forgetting.png}) plotted student-probed CoTTA (\texttt{91.40\%}); Figure 4 in this revision (\texttt{fig\_exp3\_continual\_forgetting\_corrected.png}) plots the corrected EMA-teacher trajectory (\texttt{92.70\% -> 92.60\%}, \texttt{-0.10} pts) alongside the historical student trace marked explicitly as diagnostic-only. Historical \texttt{EXP-5} logged pre-fix \texttt{CoTTA forwards = 6,000} (\texttt{7,000} actual executed at \texttt{27.371 ms/img}) and \texttt{SAR backwards = 1,600} (\texttt{n\_act * 2} overcounting rejected Step-2 samples); post-fix \texttt{6B}/\texttt{3B} CoTTA wall-clock speed remains unprofiled.
+  \item \textbf{Statistical Inference, Seeds \& Unsaved Logits:} Individual image logits/predictions were not saved to disk. Suites rely on deterministic stratified subsamples (\texttt{n = 600–1,000}/stream): \texttt{EXP-1A} seeds overlap by \texttt{7.00\%–9.00\%} (\texttt{6} shared across all 3 seeds); \texttt{EXP-1B}, \texttt{EXP-3}, and \texttt{EXP-5} each run a single \texttt{seed = 42} (\texttt{EXP-1B} corrupts identical base indices across all 15 domains; \texttt{EXP-5} is a single unwarmed run); and \texttt{EXP-1B} excluded \texttt{4} validation corruptions. Small descriptive gaps (such as \texttt{EATA} vs. \texttt{Tent} \texttt{70.89\%} vs. \texttt{70.75\%}) and shared-index error–ECE correlations are descriptive rather than formal hypothesis tests.
+  \item \textbf{Suite Coverage Asymmetry:} \texttt{CoTTA} was omitted from \texttt{EXP-1A}, \texttt{EXP-1B}, \texttt{EXP-2}, and \texttt{EXP-4}; \texttt{BN-Adapt} was omitted from \texttt{EXP-3} and \texttt{EXP-4} (so \texttt{EXP-4} class-sorted results cover only \texttt{{Source, Tent, EATA, SAR}}).
+  \item \textbf{Literature Library \& External Benchmark Citations:} Auditing the project's 10-PDF ResearchPilot library confirms \textbf{9 unique papers} plus one duplicate copy of Tent (\texttt{arXiv:2006.10726v3}). All 9 unique papers are cited against verified PDF pages; primary benchmark references (CIFAR-10, CIFAR-10-C) and the external \texttt{chenyaofo} ResNet-20 repository originate outside the 10-PDF library (\texttt{TTT++} \cite[p.~4]{liu2021_f66edb} and \texttt{ITTA} \cite[p.~3]{chen2023_551210} remain literature-only comparisons because they modify source training).
+\end{itemize}
+
+\section{13. Conclusion \& Future Work}
+Within our verified \texttt{ResNet-20-BN} scope and documented adapter configurations, our empirical results clarify practical deployment trade-offs: gradient-free \texttt{BN-Adapt} (transient batch normalization at \texttt{BS >= 2} with unmodified persistent buffers) captures the bulk of severe-shift accuracy and calibration gains at \texttt{1.02x} Source latency (\texttt{0} backwards); active-filtered Fisher-regularized \texttt{EATA} attains the highest descriptive Severity-5 (\texttt{EXP-1B}: \texttt{70.89\%}, \texttt{ECE = 0.1651}) and continual OOD (\texttt{69.57\%}) accuracies alongside \texttt{-30\%} fewer sample-backwards than \texttt{Tent}; sharpness-aware \texttt{SAR} stabilizes small online batches (\texttt{BS = 4–16}) and limits clean-ID forgetting (\texttt{-0.80} pts); and simplified CoTTA's slow-moving EMA teacher preserves clean-ID accuracy (\texttt{92.60\%}, \texttt{-0.10} pts in the corrected \texttt{EXP-3} probe) at substantially higher multi-forward/full-model cost (\texttt{8.87x} historical Source latency for \texttt{7,000} unoptimized forwards). Conversely, applying these BN adapters on mild shifts (\texttt{brightness}, \texttt{jpeg\_compression}, Severity 1), \texttt{BS = 1} unscaled-LR \texttt{Tent}, or class-sorted label-imbalanced streams harms both accuracy and calibration.
+
+Key next steps prior to formal journal submission include timing post-fix \texttt{6B/3B} CoTTA alongside full \texttt{32}-augmentation CoTTA, evaluating batch-agnostic GroupNorm/LayerNorm backbones with \texttt{SAR} and \texttt{BN-Adapt}/\texttt{CoTTA} under \texttt{EXP-4} class-sorted streams, calibrating small-batch learning-rate scaling for \texttt{Tent}, and testing AETTA-style online degradation monitors \cite[p.~8]{lee2024_2f05c4} to abstain on mild shifts.
+
+\section{Appendix A. Reproducibility, Implementation Audit \& Artifact Registry}
+All internal ResearchPilot identifiers, dataset manifests, historical experiment outputs, Phase 1 / Phase 1.1 implementation audit artifacts, and PDF library mappings are consolidated here so main-body captions remain self-contained.
+
+\subsection*{A.1 Experiments, Dataset Manifests \& Historical vs. Post-Audit Artifacts}
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Entity & Identifier / Path & Notes \& Verification Status \\
+\midrule
+Clean CIFAR-10 Dataset & Dataset \texttt{4dd4e4aa} (\texttt{50,000} train / \texttt{10,000} test PNGs) & Normalized with \texttt{mean=(0.4914,0.4822,0.4465)}, \texttt{std=(0.2023,0.1994,0.2010)} \\
+CIFAR-10-C Dataset & Dataset \texttt{58179ce5} (\texttt{19} \texttt{.npy} × \texttt{5} sev × \texttt{10,000}, Zenodo \texttt{2535967}) & MD5 \texttt{56bf5dcef84df0e2308c6dcbcbbd8499}; \texttt{EXP-1B} uses 15 core corruptions \\
+Source Checkpoint \& Fisher Cache & \texttt{chenyaofo/pytorch-cifar-models:cifar10\_resnet20}; \texttt{cifar10\_resnet20\_eata\_fisher\_n1000\_seed42.pt} & \texttt{272,474} total params (\texttt{1,568} BN affine; \texttt{672} non-\texttt{layer3} BN in SAR) \\
+\texttt{EXP-0} Clean Baseline & Exp \texttt{b7585f70-a4f1-4d28-b5db-3bc62c71fc28}; \texttt{clean\_source\_verification.json} & \texttt{92.60\%} acc, \texttt{ECE = 0.0390}, \texttt{n = 10,000}, \texttt{BS = 128} \\
+\texttt{EXP-1A} Multi-Severity Matrix & Exp \texttt{0fce4a2e-fd4f-4e55-b08b-3e839e39f7bf}; \texttt{fig\_exp1\_severity\_acc\_ece.png} (\texttt{f97b9bc6}) & \texttt{36} rows (\texttt{4} corr × \texttt{3} sev × \texttt{3} seeds); Figure 1 \\
+\texttt{EXP-1B} 15-Corruption Benchmark & Exp \texttt{fd66590b-e5d8-44e8-8fc3-075b0f6c16f5}; \texttt{fig\_exp1b\_all15\_overview.png} (\texttt{46fde068}) & \texttt{15} core corruptions, \texttt{seed = 42}, \texttt{n = 1,000}/corr; Figure 2, Table 1 \\
+\texttt{EXP-2} Small-Batch Study & Exp \texttt{d480b4c2-f559-4842-aa72-61385d7232b1}; \texttt{fig\_exp2\_batch\_size\_collapse.png} (\texttt{065cf4a5}) & \texttt{BS in {1,2,4,8,16,64}}, \texttt{3} seeds, \texttt{n = 600}; Figure 3, Table 2 \\
+\texttt{EXP-3} Continual Forgetting & Exp \texttt{27059f70-0260-422d-b4a7-e411db19e35d}; historical \texttt{fig\_exp3\_continual\_forgetting.png} (\texttt{5e119d39}) & Preserved unmodified historical archive (student probe \texttt{91.40\%}) \\
+Corrected \texttt{EXP-3} CoTTA EMA Artifact \& Figure 4 & Post-Audit Exp \texttt{ccdf415c-9036-4bca-9e1a-2d583e8d72d7} (Run \texttt{f400c6a0-5563-459c-a281-206cbe070d42}); Plot \texttt{6d127968} (\texttt{fig\_exp3\_continual\_forgetting\_corrected.png}); JSON \texttt{6a3a464f} (\texttt{ml\_research/exp3\_cotta\_ema\_clean\_retention\_corrected.json}) & Active Figure 4 (\texttt{model\_ema}: \texttt{92.70\% -> 92.60\%}, \texttt{-0.10} pts, \texttt{ECE = 0.0414}); student \texttt{91.40\%} labeled diagnostic-only \\
+\texttt{EXP-4} Online Class-Sorted Shift & Exp \texttt{e0436665-0694-4f19-bbbd-45552a9488f4}; \texttt{fig\_exp4\_imbalanced\_collapse.png} (\texttt{423e3ff9}) & \texttt{{Source, Tent, EATA, SAR}} only; Figure 5 \\
+\texttt{EXP-5} CPU Overhead Profile & Exp \texttt{1f7662ca-f662-4d72-9a14-9f50f1b7cd33}; \texttt{fig\_exp5\_overhead\_frontier.png} (\texttt{7268fd3c}) & Single unwarmed CPU run; preserves \texttt{CoTTA fwd = 6,000} (\texttt{7,000} actual) \& \texttt{SAR bwd = 1,600*}; Figure 6, Table 3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection*{A.2 ResearchPilot Literature Library Mapping (10 PDFs = 9 Unique Works + 1 Duplicate)}
+\begin{itemize}
+  \item \texttt{[c7ba7467]} Wang et al. (2024), *In Search of Lost Online Test-time Adaptation: A Survey*, \texttt{arXiv:2310.20199v3} (\texttt{2310.20199v3.pdf}).
+  \item \texttt{[0a7b237c]} Wang et al. (2021), *Tent: Fully Test-Time Adaptation by Entropy Minimization*, \textbf{ICLR 2021} (\texttt{1015\_tent\_fully\_test\_time\_adaptatio.pdf}). Duplicate copy \texttt{[e0ad6d53]} (\texttt{2006.10726v3.pdf}, identical ICLR 2021 / \texttt{arXiv:2006.10726v3} text) excluded from duplicate numbering.
+  \item \texttt{[f9780faa]} Niu et al. (2022), *Efficient Test-Time Model Adaptation without Forgetting*, \textbf{ICML 2022 (PMLR 162)} / \texttt{arXiv:2204.02610v2} (\texttt{2204.02610v2.pdf}).
+  \item \texttt{[b941db01]} Niu et al. (2023), *Towards Stable Test-Time Adaptation in Dynamic Wild World*, \textbf{ICLR 2023} / \texttt{arXiv:2302.12400v1} (\texttt{2302.12400v1.pdf}).
+  \item \texttt{[0f7b8061]} Wang et al. (2022), *Continual Test-Time Domain Adaptation*, \texttt{arXiv:2203.13591v1} (\texttt{2203.13591v1.pdf}).
+  \item \texttt{[2f05c40b]} Lee et al. (2024), *AETTA: Label-Free Accuracy Estimation for Test-Time Adaptation*, \textbf{CVPR 2024} (\texttt{Lee\_AETTA\_...\_CVPR\_2024\_paper.pdf}).
+  \item \texttt{[5512102a]} Chen et al. (2023), *Improved Test-Time Adaptation for Domain Generalization*, \textbf{CVPR 2023} (\texttt{Chen\_Improved\_...\_CVPR\_2023\_paper.pdf}).
+  \item \texttt{[f66edbbe]} Liu et al. (2021), *TTT++: When Does Self-Supervised Test-Time Training Fail or Thrive?*, \textbf{NeurIPS 2021} (\texttt{NeurIPS-2021-ttt-...Paper.pdf}).
+  \item \texttt{[1f765f3d]} Nguyen et al. (2023), *TIPI: Test Time Adaptation With Transformation Invariance*, \textbf{CVPR 2023} (\texttt{Nguyen\_TIPI\_...\_CVPR\_2023\_paper.pdf}).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig_exp1_severity_acc_ece.png}
+\caption{Figure 1: Multi-severity Accuracy and 15-bin ECE trajectories across 4 corruption families and 3 seeds (EXP-1A).}
+\label{fig:figure_1}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig_exp1b_all15_overview.png}
+\caption{Figure 2: Per-corruption Accuracy and ECE comparison across all 15 CIFAR-10-C corruptions at Severity 5 (EXP-1B).}
+\label{fig:figure_2}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig_exp2_batch_size_collapse.png}
+\caption{Figure 3: Batch-size stability and dominant-class prediction ratio across BS=1..64 (EXP-2).}
+\label{fig:figure_3}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig_exp3_continual_forgetting_corrected.png}
+\caption{Figure 4: Non-resetting continual OOD accuracy and Clean CIFAR-10 ID retention across 8 sequential Severity-5 corruptions (EXP-3). CoTTA clean retention plots the corrected EMA teacher (model\_ema: 92.70\% -> 92.60\%, -0.10 pts) from the standalone evaluation; CoTTA's historical student probe (91.40\%) is shown as a dotted diagnostic-only series.}
+\label{fig:figure_4}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig_exp4_imbalanced_collapse.png}
+\caption{Figure 5: IID shuffled vs. class-sorted online label shift collapse on ResNet-20-BN (EXP-4).}
+\label{fig:figure_5}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig_exp5_overhead_frontier.png}
+\caption{Figure 6: CPU Latency (ms/img) vs. Accuracy frontier across all six evaluated strategies (EXP-5).}
+\label{fig:figure_6}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Table 1: Grand mean \& family-wise Accuracy, ECE, NLL, and Brier across all 15 CIFAR-10-C corruptions at Severity 5 (EXP-1B).}
+\label{tab:table_1}
+\begin{tabular}{lcccccccc}
+\toprule
+Method & Mean Acc (\%) & Noise Acc (\%) & Blur Acc (\%) & Weather Acc (\%) & Digital Acc (\%) & Mean ECE & Mean NLL & Mean Brier \\
+\midrule
+Source & 49.97 & 23.00 & 50.70 & 68.95 & 50.50 & 0.3514 & 2.7198 & 0.8170 \\
+BN-Adapt & 70.23 & 55.83 & 73.70 & 76.30 & 71.48 & 0.1683 & 1.2205 & 0.4563 \\
+Tent & 70.75 & \textbf{56.63} & 73.92 & \textbf{76.65} & 72.28 & 0.1703 & 1.2104 & 0.4511 \\
+EATA & \textbf{70.89} & 56.57 & \textbf{74.10} & 76.55 & \textbf{72.78} & \textbf{0.1651} & \textbf{1.1988} & \textbf{0.4472} \\
+SAR & 70.45 & 56.17 & 73.85 & 76.37 & 71.85 & 0.1663 & 1.2112 & 0.4536 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Table 2: Batch-size sensitivity (Acc \% and 15-bin ECE) across BS=1..64 on Gaussian noise \& Contrast Severity 5 (3 seeds, EXP-2).}
+\label{tab:table_2}
+\begin{tabular}{lccccc}
+\toprule
+Batch Size & Source Acc (ECE) & BN-Adapt Acc (ECE) & Tent Acc (ECE) & EATA Acc (ECE) & SAR Acc (ECE) \\
+\midrule
+1 & 24.44 (0.567) & 24.44 (0.567) & 10.25 (0.896, collapse) & 23.08 (0.697) & 13.06 (0.807) \\
+2 & 24.44 (0.567) & \textbf{47.53 (0.105)} & 38.06 (0.293) & 47.06 (0.115) & 47.50 (0.106) \\
+4 & 24.44 (0.567) & 56.06 (0.220) & 55.64 (0.242) & 56.94 (0.223) & \textbf{59.56 (0.199)} \\
+8 & 24.44 (0.567) & 62.33 (0.210) & 61.97 (0.232) & 62.50 (0.215) & \textbf{64.08 (0.205)} \\
+16 & 24.44 (0.567) & 65.92 (0.192) & 65.81 (0.215) & 66.50 (0.194) & \textbf{66.97 (0.186)} \\
+64 & 24.44 (0.567) & 69.39 (0.174) & 69.33 (0.181) & \textbf{69.75 (0.173)} & 69.61 (0.173) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Table 3: Computational overhead, parameter footprint, and forward/backward counts on CIFAR-10-C Gaussian noise Sev-5 (n=1,000, single unwarmed CPU run, EXP-5). *Historical pre-fix telemetry: SAR logged 1,600 sample-backwards via n\_act*2 (overcounting rejected Step-2 samples; corrected post-hoc to n\_act+n\_act2); CoTTA logged 6,000 forwards while actually executing 7,000 at 27.37 ms/img (Phase 1 later reduced unprofiled forward counts to 6B/3B).}
+\label{tab:table_3}
+\begin{tabular}{lcccccccc}
+\toprule
+Method & Acc (\%) & ECE & Latency (ms/img) & Latency Ratio vs Source & Forwards & Sample-Backwards & Trainable Params & Peak RSS (MB) \\
+\midrule
+Source & 21.6 & 0.6182 & \textbf{3.09} & 1.00x & 1,000 & 0 & 0 & 514.3 \\
+BN-Adapt & 56.6 & 0.2688 & 3.14 & 1.02x & 1,000 & 0 & 0 & 514.4 \\
+Tent & 57.6 & 0.2682 & 7.30 & 2.36x & 1,000 & 1,000 & 1,568 & 605.5 \\
+EATA & \textbf{58.1} & \textbf{0.2590} & 6.01 & 1.95x & 1,000 & 700 (-30\%) & 1,568 & 606.5 \\
+SAR & 57.0 & 0.2646 & 11.43 & 3.70x & 1,800 & 1,600* & 672 & 621.6 \\
+CoTTA (4-view) & 56.6 & 0.2687 & 27.37 & 8.87x & 7,000* (6,000 logged) & 1,000 & 272,474 & 623.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{thebibliography}{99}
+\bibitem{wang2024_c7ba74} Zixin Wang, Yadan Luo, Liang Zheng, Zhuoxiao Chen, Sen Wang, Zi Huang (2024). In Search of Lost Online Test-time Adaptation: A Survey. arXiv:2310.20199v3 [cs.AI] (preprint).
+\bibitem{wang2021_0a7b23} Dequan Wang, Evan Shelhamer, Shaoteng Liu, Bruno Olshausen, Trevor Darrell (2021). Tent: Fully Test-Time Adaptation by Entropy Minimization. ICLR 2021.
+\bibitem{niu2022_f9780f} Shuaicheng Niu, Jiaxiang Wu, Yifan Zhang, Yaofo Chen, Shijian Zheng, Peilin Zhao, Mingkui Tan (2022). Efficient Test-Time Model Adaptation without Forgetting. ICML 2022 (PMLR 162); arXiv:2204.02610v2.
+\bibitem{niu2023_b941db} Shuaicheng Niu, Jiaxiang Wu, Yifan Zhang, Zhiquan Wen, Yaofo Chen, Peilin Zhao, Mingkui Tan (2023). Towards Stable Test-Time Adaptation in Dynamic Wild World. ICLR 2023; arXiv:2302.12400v1.
+\bibitem{wang2022_0f7b80} Qin Wang, Olga Fink, Luc Van Gool, Dengxin Dai (2022). Continual Test-Time Domain Adaptation. arXiv:2203.13591v1 [cs.CV] (venue not printed on local v1 PDF).
+\bibitem{lee2024_2f05c4} Taeckyung Lee, Sorn Chottananurak, Taesik Gong, Sung-Ju Lee (2024). AETTA: Label-Free Accuracy Estimation for Test-Time Adaptation. CVPR 2024.
+\bibitem{chen2023_551210} Liang Chen, Yong Zhang, Yibing Song, Ying Shan, Lingqiao Liu (2023). Improved Test-Time Adaptation for Domain Generalization. CVPR 2023.
+\bibitem{liu2021_f66edb} Yuejiang Liu, Parth Kothari, Bastien van Delft, Baptiste Bellot-Gurlet, Taylor Mordan, Alexandre Alahi (2021). TTT++: When Does Self-Supervised Test-Time Training Fail or Thrive?. NeurIPS 2021.
+\bibitem{nguyen2023_1f765f} A. Tuan Nguyen, Thanh Nguyen-Tang, Ser-Nam Lim, Philip H.S. Torr (2023). TIPI: Test Time Adaptation With Transformation Invariance. CVPR 2023.
+\end{thebibliography}
+\end{document}

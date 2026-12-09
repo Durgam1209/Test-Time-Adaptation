@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tta-benchmark"
+version = "0.1.0"
+description = "Label-free online Test-Time Adaptation (TTA) benchmark suite on CIFAR-10 and CIFAR-10-C (Source, BN-Adapt, Tent, EATA, SAR, CoTTA)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.2",
+    "torchvision>=0.17",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "scipy>=1.12",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

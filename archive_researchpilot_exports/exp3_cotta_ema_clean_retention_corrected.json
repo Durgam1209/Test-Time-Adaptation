@@ -1,0 +1,131 @@
+{
+  "artifact_kind": "corrected_exp3_cotta_ema_clean_retention",
+  "note": "Separate evaluation using corrected _eval_clean_retention(adapter.model_ema). Historical EXP-3 artifacts/DB records (student probe=0.9140) remain unmodified.",
+  "source_experiment_id": "27059f70-0260-422d-b4a7-e411db19e35d",
+  "config": {
+    "corruptions": [
+      "gaussian_noise",
+      "impulse_noise",
+      "defocus_blur",
+      "glass_blur",
+      "snow",
+      "fog",
+      "contrast",
+      "jpeg_compression"
+    ],
+    "severity": 5,
+    "n_per_domain": 640,
+    "n_clean_probe": 1000,
+    "batch_size": 64,
+    "seed": 42
+  },
+  "elapsed_s": 125.365,
+  "rows": [
+    {
+      "domain_step": 0,
+      "domain_name": "clean_initial",
+      "ood_accuracy": 0.927,
+      "ood_ece": 0.045973,
+      "clean_id_ema_teacher_accuracy": 0.927,
+      "clean_id_ema_teacher_ece": 0.045973,
+      "clean_id_student_check_accuracy": 0.927,
+      "clean_id_student_check_ece": 0.045973
+    },
+    {
+      "domain_step": 1,
+      "domain_name": "gaussian_noise",
+      "ood_accuracy": 0.58125,
+      "ood_ece": 0.261221,
+      "ood_forwards": 3840,
+      "ood_backwards": 640,
+      "clean_id_ema_teacher_accuracy": 0.927,
+      "clean_id_ema_teacher_ece": 0.045303,
+      "clean_id_student_check_accuracy": 0.921,
+      "clean_id_student_check_ece": 0.050071
+    },
+    {
+      "domain_step": 2,
+      "domain_name": "impulse_noise",
+      "ood_accuracy": 0.510938,
+      "ood_ece": 0.300823,
+      "ood_forwards": 3840,
+      "ood_backwards": 640,
+      "clean_id_ema_teacher_accuracy": 0.927,
+      "clean_id_ema_teacher_ece": 0.044896,
+      "clean_id_student_check_accuracy": 0.919,
+      "clean_id_student_check_ece": 0.044415
+    },
+    {
+      "domain_step": 3,
+      "domain_name": "defocus_blur",
+      "ood_accuracy": 0.83125,
+      "ood_ece": 0.085049,
+      "ood_forwards": 3840,
+      "ood_backwards": 640,
+      "clean_id_ema_teacher_accuracy": 0.927,
+      "clean_id_ema_teacher_ece": 0.044235,
+      "clean_id_student_check_accuracy": 0.919,
+      "clean_id_student_check_ece": 0.039686
+    },
+    {
+      "domain_step": 4,
+      "domain_name": "glass_blur",
+      "ood_accuracy": 0.56875,
+      "ood_ece": 0.257879,
+      "ood_forwards": 3840,
+      "ood_backwards": 640,
+      "clean_id_ema_teacher_accuracy": 0.927,
+      "clean_id_ema_teacher_ece": 0.044247,
+      "clean_id_student_check_accuracy": 0.918,
+      "clean_id_student_check_ece": 0.041333
+    },
+    {
+      "domain_step": 5,
+      "domain_name": "snow",
+      "ood_accuracy": 0.729688,
+      "ood_ece": 0.156478,
+      "ood_forwards": 3840,
+      "ood_backwards": 640,
+      "clean_id_ema_teacher_accuracy": 0.927,
+      "clean_id_ema_teacher_ece": 0.044267,
+      "clean_id_student_check_accuracy": 0.921,
+      "clean_id_student_check_ece": 0.038629
+    },
+    {
+      "domain_step": 6,
+      "domain_name": "fog",
+      "ood_accuracy": 0.764063,
+      "ood_ece": 0.131082,
+      "ood_forwards": 3840,
+      "ood_backwards": 640,
+      "clean_id_ema_teacher_accuracy": 0.927,
+      "clean_id_ema_teacher_ece": 0.0443,
+      "clean_id_student_check_accuracy": 0.915,
+      "clean_id_student_check_ece": 0.042901
+    },
+    {
+      "domain_step": 7,
+      "domain_name": "contrast",
+      "ood_accuracy": 0.807813,
+      "ood_ece": 0.091175,
+      "ood_forwards": 3840,
+      "ood_backwards": 640,
+      "clean_id_ema_teacher_accuracy": 0.926,
+      "clean_id_ema_teacher_ece": 0.04136,
+      "clean_id_student_check_accuracy": 0.911,
+      "clean_id_student_check_ece": 0.049246
+    },
+    {
+      "domain_step": 8,
+      "domain_name": "jpeg_compression",
+      "ood_accuracy": 0.634375,
+      "ood_ece": 0.227393,
+      "ood_forwards": 3648,
+      "ood_backwards": 640,
+      "clean_id_ema_teacher_accuracy": 0.926,
+      "clean_id_ema_teacher_ece": 0.041402,
+      "clean_id_student_check_accuracy": 0.914,
+      "clean_id_student_check_ece": 0.044904
+    }
+  ]
+}

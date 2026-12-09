@@ -1,0 +1,16 @@
+{
+  "accuracy": 0.926,
+  "error_pct": 7.4,
+  "macro_f1": 0.926079,
+  "ece": 0.038959,
+  "nll": 0.281522,
+  "brier": 0.118698,
+  "mean_conf": 0.964237,
+  "overconf_gap": 0.038237,
+  "mean_entropy": 0.099375,
+  "dominant_pred_ratio": 0.1019,
+  "n_samples": 10000,
+  "elapsed_s": 111.79,
+  "ms_per_image": 11.179,
+  "peak_rss_mb": 546.89
+}
